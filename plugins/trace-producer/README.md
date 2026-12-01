@@ -89,9 +89,39 @@ Values marked CEL are expressions over the request, as in any gateway policy.
 | `includeMcp` | no | Default true. |
 | `recordFailures` | no | Default false. |
 
-Run the plugin after authentication (`order: Late`) so that `jwt` is set.
+## Kubernetes
+
+The signing key and the client secret reach the plugin as environment
+variables of the gateway, from a Secret:
+
+```sh
+openssl genpkey -algorithm ED25519 -out producer.pem
+kubectl create secret generic trace-producer \
+  --from-file=signingKey=producer.pem \
+  --from-literal=clientSecret=<client secret>
+```
+
+The gateway's parameters list the plugin image and the two variables. A policy
+on the MCP route enables the plugin. Run it after authentication
+(`order: Late`) so that `jwt` is set.
 
 ```yaml
+apiVersion: enterpriseagentgateway.solo.io/v1alpha1
+kind: EnterpriseAgentgatewayParameters
+metadata:
+  name: gateway-params
+spec:
+  plugins:
+  - name: trace-producer
+    image: ghcr.io/solo-io/agentgateway-plugins/trace-producer:0.1.0
+  env:
+  - name: TRACE_PRODUCER_SIGNING_KEY
+    valueFrom:
+      secretKeyRef: {name: trace-producer, key: signingKey}
+  - name: TRACE_PRODUCER_CLIENT_SECRET
+    valueFrom:
+      secretKeyRef: {name: trace-producer, key: clientSecret}
+---
 apiVersion: enterpriseagentgateway.solo.io/v1alpha1
 kind: EnterpriseAgentgatewayPolicy
 metadata:
@@ -108,13 +138,41 @@ spec:
       config:
         producerId: research-gateway
         enforcementPointId: research/mcp-gateway
-        signingKey: {file: /etc/trace-producer/producer.pem}
+        signingKey: {env: TRACE_PRODUCER_SIGNING_KEY}
         workloadId: jwt.client_id
         collector:
           url: https://lock.example.com/jans-lock/api/v1/audit/trace
           tokenUrl: https://as.example.com/jans-auth/restv1/token
           clientId: research-gateway
           clientSecret: {env: TRACE_PRODUCER_CLIENT_SECRET}
+```
+
+The gateway uses the parameters through its
+`spec.infrastructure.parametersRef`, and needs a network path to the collector
+and its token endpoint.
+
+A policy server called by an MCP guardrail gets the execution's authority and
+id when the guardrail forwards the two headers:
+
+```yaml
+apiVersion: enterpriseagentgateway.solo.io/v1alpha1
+kind: EnterpriseAgentgatewayPolicy
+metadata:
+  name: tool-check
+spec:
+  targetRefs:
+  - group: agentgateway.dev
+    kind: AgentgatewayBackend
+    name: mcp
+  backend:
+    mcp:
+      guardrails:
+        processors:
+        - remote:
+            backendRef: {name: policy-server, port: 4445}
+            allowedRequestHeaders: [audit-execution-authority, audit-trace-id]
+          methods:
+            tools/call: Request
 ```
 
 ## At the collector
@@ -149,9 +207,16 @@ From the repository root:
 
 ```sh
 cargo build --release --manifest-path plugins/trace-producer/Cargo.toml
-openssl genpkey -algorithm ED25519 -out producer.pem
 agentgateway -f plugins/trace-producer/config.yaml
 ```
 
-[`config.yaml`](./config.yaml) expects an MCP server on port 8000 and a TRACE
-collector with its token endpoint on port 9000.
+[`config.yaml`](./config.yaml) names the MCP server, the collector and the
+producer's key and client secret through environment variables, listed at its
+top.
+
+For a test in a real gateway, set `ENTERPRISE_AGENTGATEWAY_LICENSE_KEY` and
+run `make e2e PLUGIN=trace-producer AGW_BIN=/path/to/agentgateway`.
+[`e2e.sh`](./e2e.sh) starts a stand-in MCP server and a stand-in collector
+([`testdata/`](./testdata/)), calls tools through the gateway, and checks the
+records the collector accepted: signature, chain, content, and the execution
+headers the MCP server received.
