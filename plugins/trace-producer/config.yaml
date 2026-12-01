@@ -1,0 +1,27 @@
+# yaml-language-server: $schema=https://agentgateway.dev/schema/config
+binds:
+- port: 3000
+  listeners:
+  - protocol: HTTP
+    routes:
+    - policies:
+        plugins:
+        - name: trace-producer
+          plugin: ./plugins/trace-producer/target/release/libagw_plugin_trace_producer.so
+          order: late
+          config:
+            producerId: example-gateway
+            enforcementPointId: example/gateway
+            signingKey: {file: ./producer.pem} # openssl genpkey -algorithm ED25519 -out producer.pem
+            workloadId: 'request.headers["x-agent"]'
+            collector:
+              url: http://127.0.0.1:9000/jans-lock/api/v1/audit/trace
+              tokenUrl: http://127.0.0.1:9000/token
+              clientId: example-gateway
+              clientSecret: {env: TRACE_PRODUCER_CLIENT_SECRET}
+      backends:
+      - mcp:
+          targets:
+          - name: tools
+            mcp:
+              host: http://127.0.0.1:8000/mcp
